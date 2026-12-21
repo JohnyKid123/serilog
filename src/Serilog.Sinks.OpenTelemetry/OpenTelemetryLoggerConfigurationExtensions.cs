@@ -39,6 +39,75 @@ public static class OpenTelemetryLoggerConfigurationExtensions
         null;
 #endif
 
+    static IExporter CreateExporter(OpenTelemetrySinkOptions options)
+    {
+        var handler = options.HttpMessageHandler ?? CreateDefaultHttpMessageHandler();
+        Func<IDisposable>? suppress = options.OnBeginSuppressInstrumentation != null
+            ? () => options.OnBeginSuppressInstrumentation(true)
+            : null;
+
+        var logsProtocol = options.EffectiveLogsProtocol;
+        var tracesProtocol = options.EffectiveTracesProtocol;
+        var logsCompression = options.EffectiveLogsCompression;
+        var tracesCompression = options.EffectiveTracesCompression;
+        var logsHeaders = options.EffectiveLogsHeaders;
+        var tracesHeaders = options.EffectiveTracesHeaders;
+        var logsEndpoint = options.LogsEndpoint;
+        var tracesEndpoint = options.TracesEndpoint;
+
+        // One exporter when only one signal is active, or when both signals resolved to the same transport.
+        // Signal-specific env vars can otherwise select a different protocol, compression, or header set per signal.
+        if (logsEndpoint == null || tracesEndpoint == null ||
+            (logsProtocol == tracesProtocol &&
+             logsCompression == tracesCompression &&
+             SameHeaders(logsHeaders, tracesHeaders)))
+        {
+            var logsOnly = logsEndpoint != null && tracesEndpoint == null;
+            var tracesOnly = tracesEndpoint != null && logsEndpoint == null;
+            var protocol = logsOnly ? logsProtocol : tracesOnly ? tracesProtocol : logsProtocol;
+            var compression = logsOnly ? logsCompression : tracesOnly ? tracesCompression : logsCompression;
+            var headers = logsOnly ? logsHeaders : tracesOnly ? tracesHeaders : logsHeaders;
+            return Exporter.Create(
+                logsEndpoint,
+                tracesEndpoint,
+                protocol,
+                compression,
+                CopyHeaders(headers),
+                handler,
+                suppress);
+        }
+
+        // The handler is not disposed by the HTTP clients constructed here, so both signals can share it.
+        return new SignalRoutingExporter(
+            Exporter.Create(logsEndpoint, tracesEndpoint: null, logsProtocol, logsCompression, CopyHeaders(logsHeaders), handler, suppress),
+            Exporter.Create(logsEndpoint: null, tracesEndpoint, tracesProtocol, tracesCompression, CopyHeaders(tracesHeaders), handler, suppress));
+    }
+
+    static Dictionary<string, string> CopyHeaders(IReadOnlyDictionary<string, string> headers)
+    {
+        var copy = new Dictionary<string, string>(headers.Count);
+        foreach (var pair in headers)
+            copy[pair.Key] = pair.Value;
+        return copy;
+    }
+
+    static bool SameHeaders(IReadOnlyDictionary<string, string> left, IReadOnlyDictionary<string, string> right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        if (left.Count != right.Count)
+            return false;
+
+        foreach (var pair in left)
+        {
+            if (!right.TryGetValue(pair.Key, out var value) || !string.Equals(value, pair.Value, StringComparison.Ordinal))
+                return false;
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// Send log events to an OTLP exporter.
     /// </summary>
@@ -47,8 +116,10 @@ public static class OpenTelemetryLoggerConfigurationExtensions
     /// </param>
     /// <param name="configure">The configuration callback.</param>
     /// <param name="ignoreEnvironment">If false the configuration will be overridden with values
-    /// from the <see href="https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/">OTLP Exporter
-    /// Configuration environment variables</see>, if present.</param>
+    /// from the <see href="https://opentelemetry.io/docs/specs/otel/protocol/exporter/">OTLP exporter
+    /// environment variables</see>, if present. Signal-specific <c>OTEL_EXPORTER_OTLP_LOGS_*</c> and
+    /// <c>OTEL_EXPORTER_OTLP_TRACES_*</c> variables take precedence over the shared
+    /// <c>OTEL_EXPORTER_OTLP_*</c> variables.</param>
     public static LoggerConfiguration OpenTelemetry(
         this LoggerSinkConfiguration loggerSinkConfiguration,
         Action<BatchedOpenTelemetrySinkOptions> configure,
@@ -67,8 +138,9 @@ public static class OpenTelemetryLoggerConfigurationExtensions
     /// The `WriteTo` configuration object.
     /// </param>
     /// <param name="configure">The configuration callback.</param>
-    /// <param name="getConfigurationVariable">Provides <see href="https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/">OTLP Exporter
-    /// Configuration variables</see> that will override other options when present.</param>
+    /// <param name="getConfigurationVariable">Provides <see href="https://opentelemetry.io/docs/specs/otel/protocol/exporter/">OTLP exporter
+    /// configuration variables</see> that will override other options when present. Signal-specific variables take
+    /// precedence over the shared <c>OTEL_EXPORTER_OTLP_*</c> variables.</param>
     public static LoggerConfiguration OpenTelemetry(
         this LoggerSinkConfiguration loggerSinkConfiguration,
         Action<BatchedOpenTelemetrySinkOptions> configure,
@@ -85,16 +157,7 @@ public static class OpenTelemetryLoggerConfigurationExtensions
             OpenTelemetryEnvironment.Configure(options, getConfigurationVariable);
         }
 
-        var exporter = Exporter.Create(
-            logsEndpoint: options.LogsEndpoint,
-            tracesEndpoint: options.TracesEndpoint,
-            protocol: options.Protocol,
-            compression: options.Compression,
-            headers: new Dictionary<string, string>(options.Headers),
-            httpMessageHandler: options.HttpMessageHandler ?? CreateDefaultHttpMessageHandler(),
-            onBeginSuppressInstrumentation: options.OnBeginSuppressInstrumentation != null ?
-                () => options.OnBeginSuppressInstrumentation(true)
-                : null);
+        var exporter = CreateExporter(options);
 
         ILogEventSink? logsSink = null, tracesSink = null;
 
@@ -193,16 +256,7 @@ public static class OpenTelemetryLoggerConfigurationExtensions
         var options = new OpenTelemetrySinkOptions();
         configure(options);
 
-        var exporter = Exporter.Create(
-            logsEndpoint: options.LogsEndpoint,
-            tracesEndpoint: options.TracesEndpoint,
-            protocol: options.Protocol,
-            compression: options.Compression,
-            headers: new Dictionary<string, string>(options.Headers),
-            httpMessageHandler: options.HttpMessageHandler ?? CreateDefaultHttpMessageHandler(),
-            onBeginSuppressInstrumentation: options.OnBeginSuppressInstrumentation != null ?
-                () => options.OnBeginSuppressInstrumentation(true)
-                : null);
+        var exporter = CreateExporter(options);
 
         ILogEventSink? logsSink = null, tracesSink = null;
 

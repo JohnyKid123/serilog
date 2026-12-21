@@ -119,9 +119,16 @@ Log.Logger = new LoggerConfiguration()
 
 ### Environment variable overrides
 
-The sink also recognizes a selection of the `OTEL_OTLP_EXPORTER_*` environment variables described in
-the [OpenTelemetry documentation](https://opentelemetry.io/docs/specs/otel/protocol/exporter/), and will
-override programmatic configuration with any environment variable values present at runtime.
+The sink recognizes the OTLP exporter environment variables described in the
+[OpenTelemetry specification](https://opentelemetry.io/docs/specs/otel/protocol/exporter/).
+Signal-specific `OTEL_EXPORTER_OTLP_LOGS_*` and `OTEL_EXPORTER_OTLP_TRACES_*` variables take
+precedence over the shared `OTEL_EXPORTER_OTLP_*` variables for endpoint, protocol, headers, and
+compression. When a signal-specific variable is unset, the shared variable is used. Resource
+attributes are read from `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`.
+
+Values present at runtime override programmatic configuration. An endpoint set with
+`OTEL_EXPORTER_OTLP_{LOGS|TRACES}_ENDPOINT` is used as-is; the shared `OTEL_EXPORTER_OTLP_ENDPOINT`
+is a base URL, and `/v1/logs` or `/v1/traces` is appended for the HTTP protocol.
 
 To switch off this behavior, pass `ignoreEnvironment: true` to the `WriteTo.OpenTelemetry()` configuration
 methods.

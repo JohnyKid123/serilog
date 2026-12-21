@@ -35,6 +35,34 @@ public class OpenTelemetrySinkOptions
     string? _logsEndpoint, _tracesEndpoint;
 
     /// <summary>
+    /// Logs transport selected by signal-specific environment variables when it differs from <see cref="Protocol"/>,
+    /// <see cref="Compression"/>, or <see cref="Headers"/>.
+    /// </summary>
+    internal OtlpSignalSettings? LogsSignalSettings { get; set; }
+
+    /// <summary>
+    /// Traces transport selected by signal-specific environment variables when it differs from <see cref="Protocol"/>,
+    /// <see cref="Compression"/>, or <see cref="Headers"/>.
+    /// </summary>
+    internal OtlpSignalSettings? TracesSignalSettings { get; set; }
+
+    internal OtlpProtocol EffectiveLogsProtocol => LogsSignalSettings?.Protocol ?? Protocol;
+
+    internal OtlpProtocol EffectiveTracesProtocol => TracesSignalSettings?.Protocol ?? Protocol;
+
+    internal OtlpCompression EffectiveLogsCompression => LogsSignalSettings?.Compression ?? Compression;
+
+    internal OtlpCompression EffectiveTracesCompression => TracesSignalSettings?.Compression ?? Compression;
+
+    internal IReadOnlyDictionary<string, string> EffectiveLogsHeaders => LogsSignalSettings?.Headers ?? (IReadOnlyDictionary<string, string>)Headers;
+
+    internal IReadOnlyDictionary<string, string> EffectiveTracesHeaders => TracesSignalSettings?.Headers ?? (IReadOnlyDictionary<string, string>)Headers;
+
+    internal bool HasExplicitLogsEndpoint => _logsEndpoint != null;
+
+    internal bool HasExplicitTracesEndpoint => _tracesEndpoint != null;
+
+    /// <summary>
     /// The URL of the OTLP exporter endpoint. This should include full scheme, host, and port information. When the
     /// protocol is <see cref="OtlpProtocol.HttpProtobuf"/>, this may also include path information, but the standard
     /// OTLP path components <c>/v1/logs</c> and <c>/v1/traces</c> should not be specified, and will be trimmed if
