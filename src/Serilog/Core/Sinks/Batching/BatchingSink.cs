@@ -48,8 +48,12 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
     readonly Queue<LogEvent> _currentBatch = new();
     readonly Task _waitForShutdownSignal;
     readonly string? _targetSinkTypeName;
+    readonly Func<TimeSpan, Task> _delay;
     Task<bool>? _cachedWaitToRead;
     ILoggingFailureListener _failureListener = SelfLog.FailureListener;
+
+    // Used only when a loop failure cannot be followed by the normal scheduler delay.
+    static readonly TimeSpan LoopFailureFallbackBackoff = TimeSpan.FromSeconds(1);
 
     /// <summary>
     /// Construct a <see cref="BatchingSink"/>.
@@ -59,6 +63,13 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
     /// it will dispose this object if possible.</param>
     /// <param name="options">Options controlling behavior of the sink.</param>
     public BatchingSink(IBatchedLogEventSink batchedSink, BatchingOptions options)
+        : this(batchedSink, options, Delay)
+    {
+    }
+
+    // The delay factory is injectable so tests can simulate a failure in the read-loop preamble.
+    // Production construction always uses Task.Delay.
+    internal BatchingSink(IBatchedLogEventSink batchedSink, BatchingOptions options, Func<TimeSpan, Task> delay)
     {
         if (options == null) throw new ArgumentNullException(nameof(options));
         if (options.BatchSizeLimit <= 0)
@@ -69,6 +80,7 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
             throw new ArgumentOutOfRangeException(nameof(options), "The retry time limit must not be negative.");
 
         _targetSink = batchedSink ?? throw new ArgumentNullException(nameof(batchedSink));
+        _delay = delay ?? throw new ArgumentNullException(nameof(delay));
         _targetSinkTypeName = _targetSink.GetType().FullName;
         _batchSizeLimit = options.BatchSizeLimit;
         _queue = options.QueueLimit is { } limit
@@ -114,27 +126,42 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
             1,
             new KeyValuePair<string, object?>(SelfMetrics.TagNames.BatchedSinkType, _targetSinkTypeName));
 
+    static Task Delay(TimeSpan interval) => Task.Delay(interval);
+
     async Task LoopAsync()
     {
         var isEagerBatch = _eagerlyEmitFirstEvent;
         do
         {
-            // Code from here through to the `try` block is expected to be infallible. It's structured this way because
-            // any failure modes within it haven't been accounted for in the rest of the sink design, and would need
-            // consideration in order for the sink to function robustly (i.e. to avoid hot/infinite looping).
-
-            var fillBatch = Task.Delay(_batchScheduler.NextInterval);
-            do
+            // Creating the delay, growing the batch, and waiting on the channel all allocate, so under memory
+            // pressure any of them can throw. An exception that escaped this loop used to fault `_runLoop` with
+            // nothing observing it until disposal, while `Emit()` kept queueing events that nothing read.
+            Task? fillBatch = null;
+            try
             {
-                while (_currentBatch.Count < _batchSizeLimit &&
-                       !_shutdownSignal.IsCancellationRequested &&
-                       _queue.Reader.TryRead(out var next))
+                fillBatch = _delay(_batchScheduler.NextInterval);
+                do
                 {
-                    _currentBatch.Enqueue(next);
-                }
-            } while ((_currentBatch.Count < _batchSizeLimit && !isEagerBatch || _currentBatch.Count == 0) &&
-                     !_shutdownSignal.IsCancellationRequested &&
-                     await TryWaitToReadAsync(_queue.Reader, fillBatch, _shutdownSignal.Token).ConfigureAwait(false));
+                    while (_currentBatch.Count < _batchSizeLimit &&
+                           !_shutdownSignal.IsCancellationRequested &&
+                           _queue.Reader.TryRead(out var next))
+                    {
+                        _currentBatch.Enqueue(next);
+                    }
+                } while ((_currentBatch.Count < _batchSizeLimit && !isEagerBatch || _currentBatch.Count == 0) &&
+                         !_shutdownSignal.IsCancellationRequested &&
+                         await TryWaitToReadAsync(_queue.Reader, fillBatch, _shutdownSignal.Token).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (!_shutdownSignal.IsCancellationRequested)
+            {
+                HandlePreambleFailure(ex);
+                await BackOffAsync(fillBatch).ConfigureAwait(false);
+                continue;
+            }
+            catch (Exception)
+            {
+                // Shutdown raced with the failure. Emit whatever was read, then leave the loop.
+            }
 
             try
             {
@@ -154,24 +181,7 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
             }
             catch (Exception ex)
             {
-                _failureListener.OnLoggingFailed(this, LoggingFailureKind.Temporary, "failed emitting a batch", _currentBatch, ex);
-                _batchScheduler.MarkFailure(out var shouldDropBatch, out var shouldDropQueue);
-
-                if (shouldDropBatch)
-                {
-                    _failureListener.OnLoggingFailed(this, LoggingFailureKind.Permanent, "dropping the current batch", _currentBatch, ex);
-                    _currentBatch.Clear();
-                }
-
-                if (shouldDropQueue)
-                {
-                    DrainOnFailure(LoggingFailureKind.Permanent, "dropping all queued events", ex);
-                }
-
-                // Wait out the remainder of the batch fill time so that we don't overwhelm the server. With each
-                // successive failure the interval will increase. Needs special handling so that we don't need to
-                // make `fillBatch` cancellable (and thus fallible).
-                await Task.WhenAny(fillBatch, _waitForShutdownSignal).ConfigureAwait(false);
+                await HandleEmissionFailureAsync(ex, fillBatch).ConfigureAwait(false);
             }
         }
         while (!_shutdownSignal.IsCancellationRequested);
@@ -204,8 +214,136 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
         }
         catch (Exception ex)
         {
-            _failureListener.OnLoggingFailed(this, LoggingFailureKind.Permanent, "dropping the current batch", _currentBatch, ex);
+            ReportFailure(LoggingFailureKind.Permanent, "dropping the current batch", _currentBatch, ex);
             DrainOnFailure(LoggingFailureKind.Final, "failed emitting a batch during shutdown; dropping remaining queued events", ex, ignoreShutdownSignal: true);
+        }
+    }
+
+    async Task HandleEmissionFailureAsync(Exception ex, Task? fillBatch)
+    {
+        try
+        {
+            ReportFailure(LoggingFailureKind.Temporary, "failed emitting a batch", _currentBatch, ex);
+            _batchScheduler.MarkFailure(out var shouldDropBatch, out var shouldDropQueue);
+
+            if (shouldDropBatch)
+            {
+                ReportFailure(LoggingFailureKind.Permanent, "dropping the current batch", _currentBatch, ex);
+                _currentBatch.Clear();
+            }
+
+            if (shouldDropQueue)
+            {
+                DrainOnFailure(LoggingFailureKind.Permanent, "dropping all queued events", ex);
+            }
+
+            // Wait out the remainder of the batch fill time so that we don't overwhelm the server. With each
+            // successive failure the interval will increase. Needs special handling so that we don't need to
+            // make `fillBatch` cancellable (and thus fallible).
+            if (fillBatch != null)
+                await Task.WhenAny(fillBatch, _waitForShutdownSignal).ConfigureAwait(false);
+            else
+                await BackOffAsync(null).ConfigureAwait(false);
+        }
+        catch (Exception handlerException)
+        {
+            ReportFailure(LoggingFailureKind.Temporary, "failed emitting a batch", events: null, handlerException);
+            await BackOffAsync(fillBatch).ConfigureAwait(false);
+        }
+    }
+
+    void HandlePreambleFailure(Exception ex)
+    {
+        try
+        {
+            ReportFailure(LoggingFailureKind.Temporary, "the batching loop failed", _currentBatch, ex);
+            _batchScheduler.MarkFailure(out var shouldDropBatch, out var shouldDropQueue);
+
+            if (shouldDropBatch)
+            {
+                ReportFailure(LoggingFailureKind.Permanent, "dropping the current batch", _currentBatch, ex);
+                _currentBatch.Clear();
+            }
+
+            if (shouldDropQueue)
+            {
+                try
+                {
+                    DrainOnFailure(LoggingFailureKind.Permanent, "dropping all queued events", ex);
+                }
+                catch (Exception drainException)
+                {
+                    ReportFailure(LoggingFailureKind.Permanent, "dropping all queued events", events: null, drainException);
+                }
+            }
+        }
+        catch (Exception handlerException)
+        {
+            ReportFailure(LoggingFailureKind.Temporary, "the batching loop failed", events: null, handlerException);
+        }
+    }
+
+    async Task BackOffAsync(Task? fillBatch)
+    {
+        if (_shutdownSignal.IsCancellationRequested)
+            return;
+
+        try
+        {
+            var wait = fillBatch ?? _delay(CapDelay(_batchScheduler.NextInterval));
+            await Task.WhenAny(wait, _waitForShutdownSignal).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            if (_shutdownSignal.IsCancellationRequested)
+                return;
+
+            try
+            {
+                await Task.Delay(LoopFailureFallbackBackoff, _shutdownSignal.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Shutting down.
+            }
+            catch (Exception)
+            {
+                // Even creating the delay failed. Sleeping allocates nothing and stops a persistent failure
+                // from becoming a hot loop. Disposal waits at most this long.
+                if (!_shutdownSignal.IsCancellationRequested)
+                    Thread.Sleep(LoopFailureFallbackBackoff);
+            }
+        }
+    }
+
+    static TimeSpan CapDelay(TimeSpan interval)
+    {
+        if (interval < TimeSpan.Zero)
+            return TimeSpan.Zero;
+
+        var max = TimeSpan.FromMilliseconds(int.MaxValue);
+        return interval > max ? max : interval;
+    }
+
+    // Failure listeners are user-supplied, and the default one formats strings. Neither may take the read
+    // loop down, and neither may escape disposal before the target sink has been disposed.
+    void ReportFailure(LoggingFailureKind kind, string message, IReadOnlyCollection<LogEvent>? events, Exception? exception)
+    {
+        try
+        {
+            _failureListener.OnLoggingFailed(this, kind, message, events, exception);
+        }
+        catch (Exception listenerException)
+        {
+            try
+            {
+                SelfLog.WriteLine("BatchingSink failure listener {0} threw while reporting '{1}': {2}",
+                    _failureListener.GetType().FullName, message, listenerException);
+            }
+            catch
+            {
+                // Nothing left that can report it.
+            }
         }
     }
 
@@ -261,12 +399,12 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
 
             if (buffer.Count == bufferLimit)
             {
-                _failureListener.OnLoggingFailed(this, kind, message, buffer, exception);
+                ReportFailure(kind, message, buffer, exception);
                 buffer.Clear();
             }
         }
 
-        _failureListener.OnLoggingFailed(this, kind, message, buffer, exception);
+        ReportFailure(kind, message, buffer, exception);
     }
 
     // Wait until `reader` has items to read. Returns `false` if the `timeout` task completes, or if the reader is cancelled.
@@ -281,7 +419,7 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
         // read task cancellation exceptions during shutdown, may be some room to improve.
         if (completed is { Exception: not null, IsCanceled: false })
         {
-            _failureListener.OnLoggingFailed(this, LoggingFailureKind.Temporary, "could not read from queue", events: null, completed.Exception);
+            ReportFailure(LoggingFailureKind.Temporary, "could not read from queue", events: null, completed.Exception);
         }
 
         if (completed == timeout)
@@ -320,7 +458,7 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
         {
             // E.g. the task was canceled before ever being run, or internally failed and threw
             // an unexpected exception.
-            _failureListener.OnLoggingFailed(this, LoggingFailureKind.Final, "caught exception during disposal", events: null, ex);
+            ReportFailure(LoggingFailureKind.Final, "caught exception during disposal", events: null, ex);
         }
 
         (_targetSink as IDisposable)?.Dispose();
@@ -340,7 +478,7 @@ sealed class BatchingSink : ILogEventSink, IDisposable, ISetLoggingFailureListen
             {
                 // E.g. the task was canceled before ever being run, or internally failed and threw
                 // an unexpected exception.
-                _failureListener.OnLoggingFailed(this, LoggingFailureKind.Final, "caught exception during async disposal", events: null, ex);
+                ReportFailure(LoggingFailureKind.Final, "caught exception during async disposal", events: null, ex);
             }
 
             if (_targetSink is IAsyncDisposable asyncDisposable)
